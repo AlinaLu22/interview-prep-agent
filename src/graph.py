@@ -7,7 +7,7 @@ validates, runs the tool and updates the state), converted to a LangGraph StateG
                      +-> decide -+-> act ---------------+-> decide (loop: model -> tool -> observation)
                      |           +-> approval_gate -> act
                      |           +-> budget_stop -> finish
-                     |           +-> finish (model says it is done)
+                     |           +-> finish (model says it is done, or the model service failed)
                      +-> finish (clarification impossible)            finish -> END
 
 Everything that matters is reused from milestone 1, not copied: the five tool contracts and run_tool
@@ -41,14 +41,20 @@ from src.tools import TransientError, run_tool, use_extractor
 
 MIN_TEXT_CHARS = 15        # same minimum as the input schemas of parse_resume / parse_vacancy
 MAX_CLARIFY_ROUNDS = 2     # after two unanswered clarifications the agent ends in a controlled way
-RECURSION_LIMIT = 100      # every tool call is 2-3 graph supersteps; LangGraph's default is too small
+RECURSION_LIMIT = 100      # minimum; every tool call is 2-3 graph supersteps, LangGraph's default (25) is too small
+MODEL_RETRYABLE_CODES = (429, 500, 503, 504)  # same codes that generate_with_retry already retries
 
 STATUS_BY_STOP_REASON = {
     "model_final_answer": "DONE",
     "clarification_needed": "clarification_needed",
     "tool_failed": "tool_failed",
+    "model_failed": "model_failed",
     "step_budget_exhausted": "stopped_step_budget",
 }
+
+# small fields whose NEW value is written to the trace next to the node that changed them
+TRACE_VALUE_FIELDS = ("step", "retry_count", "clarify_rounds", "next_action", "approved", "gap_json",
+                      "stop_reason", "status")
 
 
 # ==============================================================================
@@ -95,6 +101,7 @@ class GraphState(TypedDict, total=False):
     clarify_rounds: int
     next_action: Optional[dict]
     stop_reason: str
+    model_error: Optional[str]
     model_text: str
     status: str
     answer: str
@@ -115,12 +122,25 @@ def initial_state(user_id: str, thread_id: str, resume_text: str, vacancy_text: 
             # every field of the state has a defined starting value
             "resume_json": None, "vacancy_json": None, "gap_json": None, "saved_plan_path": None,
             "approved": False, "step": 0, "retry_count": 0, "clarify_rounds": 0,
-            "next_action": None, "stop_reason": "", "model_text": "", "status": "", "answer": ""}
+            "next_action": None, "stop_reason": "", "model_error": None, "model_text": "", "status": "",
+            "answer": ""}
 
 
-def thread_config(thread_id: str) -> dict[str, Any]:
+def recursion_limit_for(max_steps: int) -> int:
+    """LangGraph's recursion_limit must never stop the run before OUR step budget does: one step is at most
+    3 supersteps (decide, approval_gate, act), plus intake/clarify rounds and the last decide/budget_stop/finish."""
+    return max(RECURSION_LIMIT, 3 * int(max_steps) + 2 * MAX_CLARIFY_ROUNDS + 10)
+
+
+def thread_config(thread_id: str, max_steps: int = MAX_STEPS) -> dict[str, Any]:
     """The checkpointer stores one independent state per thread_id."""
-    return {"configurable": {"thread_id": thread_id}, "recursion_limit": RECURSION_LIMIT}
+    return {"configurable": {"thread_id": thread_id}, "recursion_limit": recursion_limit_for(max_steps)}
+
+
+def _is_model_service_error(err: Exception) -> bool:
+    """Errors of the model SERVICE (API status code, network, timeout), as opposed to bugs in our code."""
+    return (isinstance(getattr(err, "code", None), int) or isinstance(err, OSError)
+            or type(err).__module__.split(".")[0] in ("google", "httpx", "httpcore"))
 
 
 def _missing_inputs(state: GraphState) -> list[str]:
@@ -219,7 +239,18 @@ def build_interview_graph(llm: Any = None, notes: Optional[NoteStore] = None, ch
             return {"stop_reason": "step_budget_exhausted", "next_action": None}
         agent = _agent_state(state)
         ctx = build_context(agent, notes=notes, strategy="notes", last_n=6, query="target role missing skills")
-        action = llm.next_action(agent, ctx)
+        try:
+            action = llm.next_action(agent, ctx)
+        except Exception as e:
+            if not _is_model_service_error(e):
+                raise  # a bug in our code must stay visible, it is not a model outage
+            # the model service failed even after its own retries (e.g. Gemini 503 / 429): controlled end
+            code = getattr(e, "code", None)
+            error_type = "transient" if code in MODEL_RETRYABLE_CODES or isinstance(e, OSError) else "permanent"
+            error = f"{type(e).__name__}: {e}"[:300]
+            return {"stop_reason": "model_failed", "model_error": error, "next_action": None,
+                    "trace_events": [{"phase": "model_error", "step": step, "model": llm.name,
+                                      "error_type": error_type, "error": error}]}
         if action.kind == "final":
             return {"stop_reason": "model_final_answer", "model_text": action.text, "next_action": None,
                     "step": step + 1,  # a model decision is a step
@@ -328,7 +359,14 @@ def build_interview_graph(llm: Any = None, notes: Optional[NoteStore] = None, ch
             if agent.gap_json["missing"]:
                 run_memory_tool(notes, agent.user_id, "save_note",
                                 {"text": "Missing skills: " + ", ".join(agent.gap_json["missing"])})
-        answer = _final_answer(agent, reason)
+        if reason == "model_failed":
+            saved = (f"The approved plan was already saved to: {agent.saved_plan_path}" if agent.saved_plan_path
+                     else "Nothing was saved.")
+            answer = (f"The language model is not available right now ({state.get('model_error')}). "
+                      f"The run was stopped in a controlled way after {agent.step} steps. {saved} "
+                      "Please try again later.")
+        else:
+            answer = _final_answer(agent, reason)
         status = STATUS_BY_STOP_REASON[reason]
         return {
             "answer": answer, "status": status, "stop_reason": reason,
@@ -367,11 +405,15 @@ def stream_run(graph: Any, payload: Any, thread_id: str, trace: list[dict[str, A
     """Runs (or resumes, when payload is a Command) the graph with stream_mode='updates' and appends to
     `trace`: one line per executed node (+ the fields it changed) followed by that node's own events.
     A pause at interrupt() is recorded from the real checkpoint. Returns the state snapshot."""
-    config = thread_config(thread_id)
+    saved_values = graph.get_state(thread_config(thread_id)).values
     if isinstance(payload, dict):  # a new run on an existing thread: it must belong to the same user
-        owner = graph.get_state(config).values.get("user_id")
+        owner = saved_values.get("user_id")
         if owner and owner != payload.get("user_id"):
             raise PermissionError("thread belongs to another user")
+        max_steps = payload.get("max_steps", MAX_STEPS)
+    else:  # Command(resume=...): the budget is the one saved in the checkpointer for this thread
+        max_steps = saved_values.get("max_steps", MAX_STEPS)
+    config = thread_config(thread_id, max_steps)
     for chunk in graph.stream(payload, config, stream_mode="updates"):
         for node, update in chunk.items():
             if node == "__interrupt__":
@@ -379,8 +421,12 @@ def stream_run(graph: Any, payload: Any, thread_id: str, trace: list[dict[str, A
                     trace.append({"phase": "paused_at_interrupt", "thread_id": thread_id, "interrupt": item.value})
                 continue
             update = update or {}
-            trace.append({"phase": "node", "node": node,
-                          "changed": sorted(k for k in update if k != "trace_events")})
+            row: dict[str, Any] = {"phase": "node", "node": node,
+                                   "changed": sorted(k for k in update if k != "trace_events")}
+            values = {k: update[k] for k in TRACE_VALUE_FIELDS if k in update}
+            if values:
+                row["values"] = values  # the new value of each small field this node changed
+            trace.append(row)
             trace.extend(update.get("trace_events", []))
     snapshot = graph.get_state(config)
     if snapshot.next:

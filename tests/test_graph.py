@@ -158,6 +158,56 @@ def test_route4_step_budget_exhaustion_stops_the_run(plans_root):
     assert "step budget of 3" in v["answer"]
 
 
+class FailingModel(MockLLM):
+    """MOCK MODEL whose API fails from a given step on, like Gemini returning 503 after its own retries."""
+    name = "failing-mock"
+
+    def __init__(self, fail_from_step: int, code: int = 503):
+        super().__init__()
+        self.fail_from_step, self.code = fail_from_step, code
+
+    def next_action(self, state, context):
+        if state.step >= self.fail_from_step:
+            err = RuntimeError(f"MOCK: {self.code} UNAVAILABLE, the model is experiencing high demand")
+            err.code = self.code
+            raise err
+        return super().next_action(state, context)
+
+
+def test_route3_model_outage_ends_in_a_controlled_way(plans_root):
+    """A transient failure of the MODEL itself (not of a tool) also ends the graph in a controlled way."""
+    trace = []
+    snap = g.stream_run(g.build_interview_graph(llm=FailingModel(fail_from_step=3)),
+                        g.initial_state("daria", "t-model-down", SAMPLE_RESUME, SAMPLE_VACANCY),
+                        "t-model-down", trace)
+    v = snap.values
+    assert snap.next == () and v["status"] == "model_failed" and v["step"] == 3
+    assert [r["tool"] for r in v["tool_log"]] == ["parse_resume", "parse_vacancy", "compute_gap"]
+    assert v["saved_plan_path"] is None and not list(plans_root.glob("*.json"))
+    err = [e for e in trace if e["phase"] == "model_error"][0]
+    assert err["error_type"] == "transient" and "503" in err["error"]
+    assert node_sequence(trace)[-2:] == ["decide", "finish"]
+    assert "Nothing was saved" in v["answer"]
+
+
+def test_a_bug_in_our_code_is_not_hidden_as_a_model_outage(plans_root):
+    class BuggyModel(MockLLM):
+        def next_action(self, state, context):
+            raise KeyError("bug in the code")
+
+    with pytest.raises(KeyError):
+        g.stream_run(g.build_interview_graph(llm=BuggyModel()),
+                     g.initial_state("daria", "t-bug", SAMPLE_RESUME, SAMPLE_VACANCY), "t-bug", [])
+
+
+def test_a_large_budget_is_ended_by_the_step_budget_not_by_the_recursion_limit(plans_root):
+    """With max_steps=60 the run needs more than LangGraph's 100 supersteps: our budget must still decide."""
+    llm = ScriptedLLM([Action("tool", "no_such_tool", {})] * 80)  # a model that never stops
+    snap = g.stream_run(g.build_interview_graph(llm=llm),
+                        g.initial_state("daria", "t-big", SAMPLE_RESUME, SAMPLE_VACANCY, max_steps=60), "t-big", [])
+    assert snap.values["status"] == "stopped_step_budget" and snap.values["step"] == 60
+
+
 def test_a_retry_never_exceeds_the_remaining_budget(plans_root):
     """A retry costs a step, so the number of attempts is limited by what is left of the budget."""
     def run(max_steps):
@@ -282,6 +332,16 @@ def test_accumulating_fields_keep_everything_in_order(plans_root):
     assert v["searched_skills"] == ["docker", "ci/cd", "python", "linux", "teamwork"]
     phases = [e["phase"] for e in v["trace_events"]]
     assert phases[0] == "input" and phases[-1] == "done"
+
+
+def test_the_trace_shows_the_state_changes_of_every_node(plans_root):
+    trace, _ = g.run_route_existing_data()
+    nodes = [e for e in trace if e["phase"] == "node"]
+    acts = [e for e in nodes if e["node"] == "act"]
+    assert [e["values"]["step"] for e in acts] == list(range(1, 10))  # the budget counter, step by step
+    assert acts[2]["values"]["gap_json"]["missing"] == ["docker", "ci/cd"]  # compute_gap wrote the gap
+    assert [e for e in nodes if e["node"] == "approval_gate"][0]["values"] == {"approved": True}
+    assert nodes[-1]["values"] == {"status": "DONE", "stop_reason": "model_final_answer"}
 
 
 def test_long_term_memory_is_written_only_after_an_approved_save(plans_root):

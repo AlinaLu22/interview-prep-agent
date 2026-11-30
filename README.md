@@ -58,7 +58,7 @@ The exact diagram generated from the compiled graph is in `docs/graph.mmd` (and 
 | :-: | :--- | :--- |
 | 1 | existing data | `DONE`, 10 steps, 10 grounded questions, plan saved after approval |
 | 2 | missing information | the graph stops at `interrupt()` in `clarify`, asks, and is resumed with `Command(resume=...)` (even by a new graph object, because the state is in the checkpointer) |
-| 3 | transient failure | mock 503 in `search_question_bank` -> retry -> `DONE` (11 steps); two failures -> controlled end `tool_failed` |
+| 3 | transient failure | mock 503 in `search_question_bank` -> retry -> `DONE` (11 steps); two failures -> controlled end `tool_failed`; the model itself unavailable -> controlled end `model_failed` |
 | 4 | step budget used up | `max_steps=3` -> `stopped_step_budget`, nothing saved |
 
 Plus the **checkpointer demo**: one checkpointer, two `thread_id`s - thread A is stopped and later resumed while thread B runs to the end; the states never mix (`docs/traces/trace_graph_checkpointer_two_threads.jsonl`).
@@ -129,16 +129,18 @@ pytest -v
 
 ### 3. Generate the trace files (mock model)
 ```bash
-python -m src.agent
+python -m src.graph   # Milestone 2: docs/traces/trace_graph_*.jsonl (4 routes + checkpointer demo) and docs/graph.mmd
+python -m src.agent   # Milestone 1: docs/traces/trace_normal.jsonl and docs/traces/trace_transient.jsonl
 ```
-Writes `docs/traces/trace_normal.jsonl` and `docs/traces/trace_transient.jsonl`.
 
 ### 4. Run one conversation with the real model (optional)
 ```bash
 export GEMINI_API_KEY="..."          # never commit the key
 export GEMINI_MODEL="gemini-3.5-flash" # optional; without it the newest available Flash model is used
-python -m src.agent --live
+python -m src.graph --live           # Milestone 2: through the LangGraph graph
+python -m src.agent --live           # Milestone 1: through the lesson 4 loop
 ```
+If Gemini is unavailable (e.g. `503` or `429` after the retries), the graph ends in a controlled way with status `model_failed` and saves nothing.
 
 ### 5. Google Colab
 Open the notebook of the milestone with the badge above and choose **Runtime → Run all**. The first cell clones the repository and installs `requirements.txt`. Without a key everything runs with the mock model. To use Gemini, add a secret named `GEMINI_API_KEY` in **Colab Secrets** and enable **Notebook access**.
